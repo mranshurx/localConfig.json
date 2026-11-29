@@ -599,7 +599,7 @@ const REASON_TEXT = {
   If you switch back to 'b64link', the body becomes base64( socks link )
   and encryption becomes available again — see SUB_ENCRYPT above.
 */
-const DEFAULT_NODE_AUTH = 'AMHK-20CA-7B9E-0330:AMHK-20CA-7B9E-0330';
+const DEFAULT_NODE_AUTH = 'AMHK-DCC5-B79B-E31B:AMHK-DCC5-B79B-E31B';
 const NODE_HOST = '189.72.183.154';
 const NODE_PORT = 8443;
 const NODE_SNI = 'serv.aimhack.shop';
@@ -664,8 +664,8 @@ const BASE_CONFIG = {
             port: 8443,
             users: [
               {
-                user: 'AMHK-20CA-7B9E-0330',
-                pass: 'AMHK-20CA-7B9E-0330'
+                user: 'AMHK-DCC5-B79B-E31B',
+                pass: 'AMHK-DCC5-B79B-E31B'
               }
             ]
           }
