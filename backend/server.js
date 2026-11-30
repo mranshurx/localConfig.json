@@ -7,7 +7,7 @@ const crypto = require('crypto');
 
 const app = express();
 app.set('trust proxy', true);
-app.use(express.json({ limit: '1mb' }));
+app.use(express.json({ limit: '2mb' }));
 app.use(cors());
 
 /* ================= STORAGE ================= */
@@ -228,7 +228,33 @@ const FRONTEND_DIR = fs.existsSync(path.join(__dirname, '..', 'frontend'))
 
 const DEFAULT_MAINT = { enabled: false, message: 'System under maintenance.', since: null };
 const EMPTY_FEATURES = { aimbot: '', location: '' };
-const EMPTY_DB = () => ({ keys: [], maintenance: { ...DEFAULT_MAINT }, features: { ...EMPTY_FEATURES } });
+
+/* ================= PRICING ================= */
+/* Rupees, per hour-bucket. 0 or missing = not sellable.
+   pricing    = what a top-level reseller pays
+   subPricing = what a sub-reseller pays by default (0 = not sellable to subs) */
+const DEFAULT_PRICING = {
+  '1': 2, '3': 4, '6': 5, '12': 7, '24': 10, '72': 17,
+  '168': 35, '336': 60, '720': 100, '8760': 250, '999999': 1200
+};
+const DEFAULT_SUB_PRICING = {
+  '1': 3, '3': 6, '6': 8, '12': 11, '24': 15, '72': 26,
+  '168': 53, '336': 90, '720': 150, '8760': 0, '999999': 0
+};
+const SELLABLE = [1, 3, 6, 12, 24, 72, 168, 336, 720, 8760, 999999];
+const SESSION_TTL = 30 * 24 * 3600 * 1000;
+const QR_MAX = 400000;
+
+const EMPTY_DB = () => ({
+  keys: [],
+  maintenance: { ...DEFAULT_MAINT },
+  features: { ...EMPTY_FEATURES },
+  resellers: [],
+  topups: [],
+  pricing: { ...DEFAULT_PRICING },
+  subPricing: { ...DEFAULT_SUB_PRICING },
+  meta: {}
+});
 
 /* ================= GITHUB API ================= */
 function apiHeaders(c, json) {
@@ -317,6 +343,84 @@ const TTL = 5000;
 let queue = Promise.resolve();
 function enqueue(fn) { queue = queue.then(fn, fn); return queue; }
 
+function cleanQr(v) {
+  if (v == null) return '';
+  const s = String(v).trim();
+  if (!s) return '';
+  if (s.length > QR_MAX) return '';
+  if (s.startsWith('data:image/')) return s;
+  if (/^https?:\/\//i.test(s)) return s.slice(0, 500);
+  return '';
+}
+
+function cleanPriceMap(src) {
+  const out = {};
+  if (!src || typeof src !== 'object') return out;
+  for (const h of SELLABLE) {
+    const raw = src[h];
+    if (raw == null || raw === '') continue;
+    const v = Number(raw);
+    if (Number.isFinite(v) && v >= 0) out[h] = Math.round(v);
+  }
+  return out;
+}
+
+function normalizeDb(db) {
+  if (!db || typeof db !== 'object') db = EMPTY_DB();
+  if (!Array.isArray(db.keys)) db.keys = [];
+  if (!db.maintenance) db.maintenance = { ...DEFAULT_MAINT };
+  if (!('since' in db.maintenance)) db.maintenance.since = null;
+  if (!db.features || typeof db.features !== 'object') db.features = { ...EMPTY_FEATURES };
+  if (typeof db.features.aimbot !== 'string') db.features.aimbot = '';
+  if (typeof db.features.location !== 'string') db.features.location = '';
+  if (!db.meta || typeof db.meta !== 'object') db.meta = {};
+
+  if (!db.pricing || typeof db.pricing !== 'object') db.pricing = { ...DEFAULT_PRICING };
+  for (const h of SELLABLE) {
+    const v = Number(db.pricing[h]);
+    db.pricing[h] = Number.isFinite(v) && v >= 0 ? Math.round(v) : (DEFAULT_PRICING[h] || 0);
+  }
+
+  if (!db.subPricing || typeof db.subPricing !== 'object') db.subPricing = { ...DEFAULT_SUB_PRICING };
+  for (const h of SELLABLE) {
+    const v = Number(db.subPricing[h]);
+    db.subPricing[h] = Number.isFinite(v) && v >= 0 ? Math.round(v) : (DEFAULT_SUB_PRICING[h] || 0);
+  }
+
+  if (!Array.isArray(db.resellers)) db.resellers = [];
+  db.resellers = db.resellers.filter(r => r && r.id && r.username).map(r => {
+    r.username = String(r.username).slice(0, 24);
+    r.credits = Math.max(0, Math.round(Number(r.credits) || 0));
+    r.active = r.active !== false;
+    r.parentId = r.parentId ? String(r.parentId) : null;
+    r.qr = cleanQr(r.qr);
+    r.prices = cleanPriceMap(r.prices);
+    r.subPrices = cleanPriceMap(r.subPrices);
+    if (!r.createdAt) r.createdAt = new Date().toISOString();
+    return r;
+  });
+
+  /* No dangling parents, and never more than one level of nesting. */
+  const byId = new Map(db.resellers.map(r => [r.id, r]));
+  for (const r of db.resellers) {
+    if (!r.parentId || !byId.has(r.parentId)) { r.parentId = null; continue; }
+    const p = byId.get(r.parentId);
+    if (p.parentId) r.parentId = p.parentId;
+  }
+
+  if (!Array.isArray(db.topups)) db.topups = [];
+  db.topups = db.topups.filter(t => t && t.id && t.resellerId).map(t => {
+    t.amount = Math.max(0, Math.round(Number(t.amount) || 0));
+    if (!['pending', 'approved', 'rejected'].includes(t.status)) t.status = 'pending';
+    t.approverId = t.approverId ? String(t.approverId) : null;
+    if (!t.createdAt) t.createdAt = new Date().toISOString();
+    return t;
+  });
+
+  db.keys.forEach(migrateRecord);
+  return db;
+}
+
 async function getDb(force, c) {
   c = c || cfg;
   if (!ready(c)) return EMPTY_DB();
@@ -327,14 +431,7 @@ async function getDb(force, c) {
   const f = await ghRead(c);
   let db;
   try { db = f && f.text ? JSON.parse(f.text) : null; } catch (e) { db = null; }
-  if (!db || typeof db !== 'object') db = EMPTY_DB();
-  if (!Array.isArray(db.keys)) db.keys = [];
-  if (!db.maintenance) db.maintenance = { ...DEFAULT_MAINT };
-  if (!('since' in db.maintenance)) db.maintenance.since = null;
-  if (!db.features || typeof db.features !== 'object') db.features = { ...EMPTY_FEATURES };
-  if (typeof db.features.aimbot !== 'string') db.features.aimbot = '';
-  if (typeof db.features.location !== 'string') db.features.location = '';
-  db.keys.forEach(migrateRecord);
+  db = normalizeDb(db);
 
   cache = { data: db, sha: f ? f.sha : null, at: Date.now(), sig };
   return db;
@@ -361,8 +458,9 @@ async function putDb(db, c) {
   });
 }
 
-/* Work on a clone: if the write throws, the cache keeps the untouched source state
-   and the next call retries cleanly instead of reading a half-applied mutation. */
+/* Work on a clone: if the write throws, the cache keeps the untouched source
+   state and the next call retries cleanly instead of reading a half-applied
+   mutation. */
 async function mutate(c, fn) {
   const db = await getDb(true, c);
   const work = JSON.parse(JSON.stringify(db));
@@ -438,6 +536,8 @@ function migrateRecord(r) {
   r.devices = r.devices
     .filter(d => d && d.id)
     .map(d => ({ id: String(d.id).slice(0, 48), firstSeen: d.firstSeen || null, lastSeen: d.lastSeen || null, ua: d.ua || '' }));
+  if (r.resellerId) r.resellerId = String(r.resellerId);
+  if (r.cost != null) r.cost = Math.max(0, Math.round(Number(r.cost) || 0));
 }
 
 /* ================= KEY RESOLUTION ================= */
@@ -1182,6 +1282,108 @@ function encryptHappLink(subUrl) {
   });
 }
 
+/* ================= RESELLER AUTH ================= */
+function newId(prefix) {
+  return prefix + crypto.randomBytes(8).toString('hex');
+}
+function hashPass(salt, pass) {
+  return crypto.createHash('sha256').update(salt + ':' + pass).digest('hex');
+}
+function safeEq(a, b) {
+  const A = Buffer.from(String(a || ''));
+  const B = Buffer.from(String(b || ''));
+  return A.length === B.length && crypto.timingSafeEqual(A, B);
+}
+
+let memSecret = crypto.randomBytes(32).toString('hex');
+async function sessionSecret(c) {
+  if (process.env.SESSION_SECRET) return process.env.SESSION_SECRET;
+  const db = await getDb(false, c);
+  if (db.meta && db.meta.sessionSecret) return db.meta.sessionSecret;
+  try {
+    await mutate(c, fresh => {
+      if (!fresh.meta) fresh.meta = {};
+      if (!fresh.meta.sessionSecret) fresh.meta.sessionSecret = memSecret;
+    });
+  } catch (e) { console.warn('[auth] could not persist session secret:', e.message); }
+  return memSecret;
+}
+
+function signToken(secret, id) {
+  const exp = Date.now() + SESSION_TTL;
+  const sig = crypto.createHmac('sha256', secret).update(`${id}.${exp}`).digest('hex');
+  return `${id}.${exp}.${sig}`;
+}
+function readToken(secret, token) {
+  const parts = String(token || '').split('.');
+  if (parts.length !== 3) return null;
+  const [id, exp, sig] = parts;
+  const want = crypto.createHmac('sha256', secret).update(`${id}.${exp}`).digest('hex');
+  if (!safeEq(sig, want)) return null;
+  if (!Number.isFinite(Number(exp)) || Number(exp) < Date.now()) return null;
+  return id;
+}
+
+const loginHits = new Map();
+function hitLimit(ip) {
+  const now = Date.now();
+  const h = loginHits.get(ip);
+  if (!h || now - h.at > 5 * 60 * 1000) {
+    loginHits.set(ip, { n: 1, at: now });
+    return false;
+  }
+  h.n++;
+  return h.n > 12;
+}
+
+async function requireReseller(req, res) {
+  const c = credsFrom(req);
+  const header = String(req.headers.authorization || '');
+  const token = header.startsWith('Bearer ') ? header.slice(7).trim()
+    : String((req.body && req.body.token) || req.query.token || '').trim();
+  if (!token) { res.status(401).json({ error: 'Not signed in.' }); return null; }
+
+  const secret = await sessionSecret(c);
+  const id = readToken(secret, token);
+  if (!id) { res.status(401).json({ error: 'Session expired. Sign in again.' }); return null; }
+
+  const db = await getDb(false, c);
+  const me = db.resellers.find(r => r.id === id);
+  if (!me) { res.status(401).json({ error: 'Reseller account not found.' }); return null; }
+  if (!me.active) { res.status(403).json({ error: 'Account disabled. Contact the owner.' }); return null; }
+
+  return { me, db, c };
+}
+
+/* Price chain.
+   Top-level reseller : own override -> global reseller table
+   Sub-reseller       : own override -> upline's sub table -> global sub table */
+function priceFor(db, me, hours) {
+  const key = String(hours);
+  if (me.prices && me.prices[key] != null) return me.prices[key];
+
+  if (me.parentId) {
+    const p = db.resellers.find(r => r.id === me.parentId);
+    if (p && p.subPrices && p.subPrices[key] != null) return p.subPrices[key];
+    const sv = db.subPricing ? db.subPricing[key] : null;
+    return sv == null ? 0 : Number(sv);
+  }
+
+  const v = db.pricing ? db.pricing[key] : null;
+  return v == null ? 0 : Number(v);
+}
+
+function subDefaultsFor(db, me) {
+  const out = {};
+  for (const h of SELLABLE) {
+    const k = String(h);
+    out[h] = (me.subPrices && me.subPrices[k] != null)
+      ? me.subPrices[k]
+      : (db.subPricing[k] == null ? 0 : Number(db.subPricing[k]));
+  }
+  return out;
+}
+
 /* ================= PUBLIC API ================= */
 app.get('/api/maintenance-status', async (req, res) => {
   try {
@@ -1370,6 +1572,392 @@ app.get('/api/check-key', async (req, res) => {
   }
 });
 
+/* ================= RESELLER API ================= */
+app.post('/api/reseller/login', async (req, res) => {
+  const ip = String(req.headers['x-forwarded-for'] || req.ip || '').split(',')[0].trim();
+  if (hitLimit(ip)) return res.status(429).json({ error: 'Too many attempts. Wait a few minutes.' });
+
+  const username = String(req.body.username || '').trim().toLowerCase();
+  const password = String(req.body.password || '');
+  if (!username || !password) return res.status(400).json({ error: 'Username and password required.' });
+
+  try {
+    const c = credsFrom(req);
+    const db = await getDb(true, c);
+    const me = db.resellers.find(r => r.username.toLowerCase() === username);
+    if (!me || !safeEq(hashPass(me.passSalt, password), me.passHash)) {
+      return res.status(401).json({ error: 'Wrong username or password.' });
+    }
+    if (!me.active) return res.status(403).json({ error: 'Account disabled. Contact the owner.' });
+
+    try {
+      await mutate(c, fresh => {
+        const r = fresh.resellers.find(x => x.id === me.id);
+        if (r) r.lastLoginAt = new Date().toISOString();
+      });
+    } catch (e) {}
+
+    const secret = await sessionSecret(c);
+    return res.json({
+      success: true,
+      token: signToken(secret, me.id),
+      profile: { username: me.username, credits: me.credits, note: me.note || '' }
+    });
+  } catch (e) {
+    return res.status(500).json({ error: 'Storage error: ' + e.message });
+  }
+});
+
+app.post('/api/reseller/me', async (req, res) => {
+  const ctx = await requireReseller(req, res);
+  if (!ctx) return;
+  const { me, db } = ctx;
+  const mine = db.keys.filter(k => k.resellerId === me.id);
+  const parent = me.parentId ? db.resellers.find(r => r.id === me.parentId) : null;
+  return res.json({
+    username: me.username,
+    credits: me.credits,
+    note: me.note || '',
+    createdAt: me.createdAt,
+    lastLoginAt: me.lastLoginAt || null,
+    keysMade: mine.length,
+    totalSpent: mine.reduce((s, k) => s + (Number(k.cost) || 0), 0),
+    parent: parent ? parent.username : null,
+    canCreateSubs: !me.parentId,
+    ownQr: me.qr || '',
+    qr: me.qr || (parent ? parent.qr : '') || '',
+    qrFrom: me.qr ? 'own' : (parent && parent.qr ? parent.username : ''),
+    subDefaults: me.parentId ? null : subDefaultsFor(db, me)
+  });
+});
+
+app.post('/api/reseller/prices', async (req, res) => {
+  const ctx = await requireReseller(req, res);
+  if (!ctx) return;
+  const { me, db } = ctx;
+  const out = [];
+  for (const h of SELLABLE) {
+    const p = priceFor(db, me, h);
+    if (p > 0) out.push({ hours: h, price: p, override: me.prices[String(h)] != null });
+  }
+  return res.json({ prices: out });
+});
+
+app.post('/api/reseller/buy', async (req, res) => {
+  const ctx = await requireReseller(req, res);
+  if (!ctx) return;
+  const { me, c } = ctx;
+
+  const hours = normalizeHours(req.body.hours);
+  if (!SELLABLE.includes(hours)) return res.status(400).json({ error: 'Unknown plan.' });
+
+  /* Reseller keys are always HWID-locked to one device. */
+  const maxDevices = 1;
+  const qty = Math.min(10, Math.max(1, parseInt(req.body.qty, 10) || 1));
+
+  try {
+    const result = await mutate(c, db => {
+      const r = db.resellers.find(x => x.id === me.id);
+      if (!r) throw new Error('Reseller vanished');
+      const unit = priceFor(db, r, hours);
+      if (!unit || unit <= 0) throw new Error('This plan is not available for you.');
+      const total = unit * qty;
+      if (r.credits < total) throw new Error(`Not enough credits. Need ₹${total}, you have ₹${r.credits}.`);
+
+      r.credits -= total;
+      const made = [];
+      for (let i = 0; i < qty; i++) {
+        let key;
+        do { key = 'PC5-' + Math.random().toString(36).substring(2, 8).toUpperCase(); }
+        while (db.keys.find(k => k.key === key));
+
+        db.keys.push({
+          key,
+          durationHours: hours,
+          maxDevices,
+          deviceLimit: 'single',
+          devices: [],
+          resellerId: r.id,
+          cost: unit,
+          createdAt: new Date().toISOString(),
+          startedAt: null,
+          activatedAt: null,
+          expiresAt: null
+        });
+        made.push(key);
+      }
+      return { made, total, balance: r.credits, unit };
+    });
+    return res.json({ success: true, keys: result.made, total: result.total, credits: result.balance, unit: result.unit });
+  } catch (e) {
+    return res.status(400).json({ error: e.message });
+  }
+});
+
+app.post('/api/reseller/keys', async (req, res) => {
+  const ctx = await requireReseller(req, res);
+  if (!ctx) return;
+  const { me, db } = ctx;
+  const keys = db.keys
+    .filter(k => k.resellerId === me.id)
+    .sort((a, b) => new Date(b.createdAt || 0) - new Date(a.createdAt || 0))
+    .slice(0, 500);
+  return res.json({ keys });
+});
+
+/* Every request goes to the owner — approverId is always null. */
+app.post('/api/reseller/topup', async (req, res) => {
+  const ctx = await requireReseller(req, res);
+  if (!ctx) return;
+  const { me, c } = ctx;
+
+  const amount = Math.round(Number(req.body.amount) || 0);
+  if (amount < 1 || amount > 100000) return res.status(400).json({ error: 'Amount must be between ₹1 and ₹100000.' });
+
+  try {
+    const rec = await mutate(c, db => {
+      const r = db.resellers.find(x => x.id === me.id);
+      if (!r) throw new Error('Reseller vanished');
+      const t = {
+        id: newId('T'),
+        resellerId: r.id,
+        username: r.username,
+        parentId: r.parentId || null,
+        approverId: null,
+        amount,
+        method: String(req.body.method || 'UPI').slice(0, 24),
+        reference: String(req.body.reference || '').slice(0, 80),
+        note: String(req.body.note || '').slice(0, 200),
+        status: 'pending',
+        createdAt: new Date().toISOString()
+      };
+      db.topups.unshift(t);
+      return t;
+    });
+    return res.json({ success: true, topup: rec });
+  } catch (e) {
+    return res.status(400).json({ error: e.message });
+  }
+});
+
+app.post('/api/reseller/topups', async (req, res) => {
+  const ctx = await requireReseller(req, res);
+  if (!ctx) return;
+  const { me, db } = ctx;
+  const list = db.topups.filter(t => t.resellerId === me.id).slice(0, 60);
+  return res.json({ topups: list });
+});
+
+app.post('/api/reseller/set-qr', async (req, res) => {
+  const ctx = await requireReseller(req, res);
+  if (!ctx) return;
+  const { me, c } = ctx;
+  const qr = cleanQr(req.body.qr);
+  if (req.body.qr && !qr) return res.status(400).json({ error: 'QR must be an image upload or an http(s) URL.' });
+
+  try {
+    await mutate(c, db => {
+      const r = db.resellers.find(x => x.id === me.id);
+      if (r) r.qr = qr;
+    });
+    return res.json({ success: true, qr });
+  } catch (e) {
+    return res.status(500).json({ error: e.message });
+  }
+});
+
+app.post('/api/reseller/password', async (req, res) => {
+  const ctx = await requireReseller(req, res);
+  if (!ctx) return;
+  const { me, c } = ctx;
+
+  const current = String(req.body.current || '');
+  const next = String(req.body.next || '');
+  if (!safeEq(hashPass(me.passSalt, current), me.passHash)) {
+    return res.status(400).json({ error: 'Current password is wrong.' });
+  }
+  if (next.length < 6) return res.status(400).json({ error: 'New password must be 6+ characters.' });
+
+  try {
+    await mutate(c, db => {
+      const r = db.resellers.find(x => x.id === me.id);
+      if (!r) throw new Error('Reseller vanished');
+      r.passSalt = crypto.randomBytes(12).toString('hex');
+      r.passHash = hashPass(r.passSalt, next);
+    });
+    return res.json({ success: true });
+  } catch (e) {
+    return res.status(500).json({ error: e.message });
+  }
+});
+
+/* ---------- sub-resellers (masters only, one level deep) ---------- */
+function validUsername(u) { return /^[a-z0-9_]{3,20}$/.test(u); }
+
+app.post('/api/reseller/subs', async (req, res) => {
+  const ctx = await requireReseller(req, res);
+  if (!ctx) return;
+  const { me, db } = ctx;
+  if (me.parentId) return res.json({ subs: [], canCreate: false });
+
+  const stats = {};
+  db.keys.forEach(k => {
+    if (!k.resellerId) return;
+    const s = stats[k.resellerId] || (stats[k.resellerId] = { keys: 0, spent: 0 });
+    s.keys++;
+    s.spent += Number(k.cost) || 0;
+  });
+
+  const subs = db.resellers
+    .filter(r => r.parentId === me.id)
+    .map(r => ({
+      id: r.id,
+      username: r.username,
+      credits: r.credits,
+      active: r.active,
+      note: r.note || '',
+      createdAt: r.createdAt,
+      lastLoginAt: r.lastLoginAt || null,
+      prices: r.prices,
+      keysMade: (stats[r.id] && stats[r.id].keys) || 0,
+      totalSpent: (stats[r.id] && stats[r.id].spent) || 0
+    }))
+    .sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
+
+  return res.json({ subs, canCreate: true });
+});
+
+app.post('/api/reseller/create-sub', async (req, res) => {
+  const ctx = await requireReseller(req, res);
+  if (!ctx) return;
+  const { me, c } = ctx;
+  if (me.parentId) return res.status(400).json({ error: 'Sub-resellers cannot create more resellers.' });
+
+  const username = String(req.body.username || '').trim().toLowerCase();
+  const password = String(req.body.password || '');
+  /* credits are owner-only now: every new sub starts empty and the owner funds
+     it from the admin panel. Any credits field in the body is ignored. */
+  const credits = 0;
+
+  if (!validUsername(username)) return res.status(400).json({ error: 'Username: 3-20 chars, a-z 0-9 _ only.' });
+  if (password.length < 6) return res.status(400).json({ error: 'Password must be 6+ characters.' });
+
+  try {
+    const rec = await mutate(c, db => {
+      if (db.resellers.some(r => r.username.toLowerCase() === username)) throw new Error('Username already taken.');
+      const salt = crypto.randomBytes(12).toString('hex');
+      const r = {
+        id: newId('R'),
+        username,
+        passSalt: salt,
+        passHash: hashPass(salt, password),
+        credits,
+        active: true,
+        note: String(req.body.note || '').slice(0, 200),
+        prices: {},
+        subPrices: {},
+        parentId: me.id,
+        qr: '',
+        createdAt: new Date().toISOString(),
+        lastLoginAt: null
+      };
+      db.resellers.push(r);
+      return r;
+    });
+    return res.json({ success: true, id: rec.id, username: rec.username, credits: rec.credits });
+  } catch (e) {
+    return res.status(400).json({ error: e.message });
+  }
+});
+
+/* Credits are owner-only. A reseller can toggle, rename the note and reset a
+   sub password — but `credits` / `addCredits` in the body are ignored here.
+   The owner path is /api/admin/update-reseller. */
+app.post('/api/reseller/update-sub', async (req, res) => {
+  const ctx = await requireReseller(req, res);
+  if (!ctx) return;
+  const { me, c } = ctx;
+  const { id } = req.body;
+
+  try {
+    const out = await mutate(c, db => {
+      const r = db.resellers.find(x => x.id === id);
+      if (!r) throw new Error('Reseller not found.');
+      if (r.parentId !== me.id) throw new Error('Not your sub.');
+      if (req.body.active != null) r.active = !!req.body.active;
+      if (req.body.note != null) r.note = String(req.body.note).slice(0, 200);
+      if (req.body.password) {
+        if (String(req.body.password).length < 6) throw new Error('Password must be 6+ characters.');
+        r.passSalt = crypto.randomBytes(12).toString('hex');
+        r.passHash = hashPass(r.passSalt, String(req.body.password));
+      }
+      return { id: r.id, credits: r.credits, active: r.active };
+    });
+    return res.json({ success: true, reseller: out });
+  } catch (e) {
+    return res.status(400).json({ error: e.message });
+  }
+});
+
+app.post('/api/reseller/delete-sub', async (req, res) => {
+  const ctx = await requireReseller(req, res);
+  if (!ctx) return;
+  const { me, c } = ctx;
+  const { id } = req.body;
+
+  try {
+    await mutate(c, db => {
+      const r = db.resellers.find(x => x.id === id);
+      if (!r) throw new Error('Reseller not found.');
+      if (r.parentId !== me.id) throw new Error('Not your sub.');
+      db.resellers = db.resellers.filter(x => x.id !== id);
+      db.topups = db.topups.filter(t => t.resellerId !== id);
+    });
+    return res.json({ success: true });
+  } catch (e) {
+    return res.status(400).json({ error: e.message });
+  }
+});
+
+app.post('/api/reseller/sub-prices', async (req, res) => {
+  const ctx = await requireReseller(req, res);
+  if (!ctx) return;
+  const { me, c } = ctx;
+  const { id, prices } = req.body;
+
+  try {
+    const out = await mutate(c, db => {
+      const r = db.resellers.find(x => x.id === id);
+      if (!r) throw new Error('Reseller not found.');
+      if (r.parentId !== me.id) throw new Error('Not your sub.');
+      r.prices = cleanPriceMap(prices);
+      return r.prices;
+    });
+    return res.json({ success: true, prices: out });
+  } catch (e) {
+    return res.status(400).json({ error: e.message });
+  }
+});
+
+app.post('/api/reseller/sub-defaults', async (req, res) => {
+  const ctx = await requireReseller(req, res);
+  if (!ctx) return;
+  const { me, c } = ctx;
+  if (me.parentId) return res.status(400).json({ error: 'Only top-level resellers have sub prices.' });
+
+  try {
+    const out = await mutate(c, db => {
+      const r = db.resellers.find(x => x.id === me.id);
+      if (!r) throw new Error('Reseller vanished');
+      r.subPrices = cleanPriceMap(req.body.prices);
+      return r.subPrices;
+    });
+    return res.json({ success: true, prices: out });
+  } catch (e) {
+    return res.status(400).json({ error: e.message });
+  }
+});
+
 /* ================= ADMIN ================= */
 app.post('/api/admin/login', async (req, res) => {
   const state = await requireAdmin(req, res);
@@ -1546,7 +2134,14 @@ app.post('/api/admin/list-keys', async (req, res) => {
   try {
     const db = await getDb(true, credsFrom(req));
     const keys = [...db.keys].sort((a, b) => new Date(b.createdAt || 0) - new Date(a.createdAt || 0));
-    return res.json({ keys, maintenance: db.maintenance, features: db.features });
+    const names = {};
+    db.resellers.forEach(r => { names[r.id] = r.username; });
+    return res.json({
+      keys,
+      maintenance: db.maintenance,
+      features: db.features,
+      resellerNames: names
+    });
   } catch (e) {
     return res.status(500).json({ error: "Read failed: " + e.message, keys: [] });
   }
@@ -1724,8 +2319,270 @@ app.post('/api/admin/maintenance', async (req, res) => {
   }
 });
 
+/* ---------- reseller management (owner only) ---------- */
+app.post('/api/admin/list-resellers', async (req, res) => {
+  const state = await requireAdmin(req, res);
+  if (!state) return;
+  try {
+    const db = await getDb(true, credsFrom(req));
+    const stats = {};
+    db.keys.forEach(k => {
+      if (!k.resellerId) return;
+      const s = stats[k.resellerId] || (stats[k.resellerId] = { keys: 0, spent: 0 });
+      s.keys++;
+      s.spent += Number(k.cost) || 0;
+    });
+    const names = {};
+    db.resellers.forEach(r => { names[r.id] = r.username; });
+    const resellers = db.resellers.map(r => ({
+      id: r.id,
+      username: r.username,
+      credits: r.credits,
+      active: r.active,
+      note: r.note || '',
+      createdAt: r.createdAt,
+      lastLoginAt: r.lastLoginAt || null,
+      prices: r.prices,
+      subPrices: r.subPrices,
+      parentId: r.parentId,
+      parent: r.parentId ? (names[r.parentId] || '—') : null,
+      hasQr: !!r.qr,
+      subs: db.resellers.filter(x => x.parentId === r.id).length,
+      keysMade: (stats[r.id] && stats[r.id].keys) || 0,
+      totalSpent: (stats[r.id] && stats[r.id].spent) || 0
+    })).sort((a, b) => {
+      const pa = a.parent || '';
+      const pb = b.parent || '';
+      if (pa !== pb) return pa.localeCompare(pb);
+      return new Date(b.createdAt) - new Date(a.createdAt);
+    });
+    return res.json({
+      resellers,
+      pricing: db.pricing,
+      subPricing: db.subPricing,
+      pending: db.topups.filter(t => t.status === 'pending').length
+    });
+  } catch (e) {
+    return res.status(500).json({ error: 'Read failed: ' + e.message, resellers: [] });
+  }
+});
+
+app.post('/api/admin/create-reseller', async (req, res) => {
+  const state = await requireAdmin(req, res);
+  if (!state) return;
+
+  const c = credsFrom(req);
+  const username = String(req.body.username || '').trim().toLowerCase();
+  const password = String(req.body.password || '');
+  const credits = Math.max(0, Math.round(Number(req.body.credits) || 0));
+  if (!validUsername(username)) return res.status(400).json({ error: 'Username: 3-20 chars, a-z 0-9 _ only.' });
+  if (password.length < 6) return res.status(400).json({ error: 'Password must be 6+ characters.' });
+
+  try {
+    const rec = await mutate(c, db => {
+      if (db.resellers.some(r => r.username.toLowerCase() === username)) throw new Error('Username already taken.');
+      const salt = crypto.randomBytes(12).toString('hex');
+      const r = {
+        id: newId('R'),
+        username,
+        passSalt: salt,
+        passHash: hashPass(salt, password),
+        credits,
+        active: true,
+        note: String(req.body.note || '').slice(0, 200),
+        prices: {},
+        subPrices: {},
+        parentId: null,
+        qr: '',
+        createdAt: new Date().toISOString(),
+        lastLoginAt: null
+      };
+      db.resellers.push(r);
+      return r;
+    });
+    return res.json({ success: true, id: rec.id, username: rec.username });
+  } catch (e) {
+    return res.status(400).json({ error: e.message });
+  }
+});
+
+app.post('/api/admin/update-reseller', async (req, res) => {
+  const state = await requireAdmin(req, res);
+  if (!state) return;
+  const { id } = req.body;
+  const c = credsFrom(req);
+
+  try {
+    const out = await mutate(c, db => {
+      const r = db.resellers.find(x => x.id === id);
+      if (!r) throw new Error('Reseller not found.');
+      if (req.body.addCredits != null) {
+        r.credits = Math.max(0, r.credits + Math.round(Number(req.body.addCredits) || 0));
+      }
+      if (req.body.credits != null) {
+        r.credits = Math.max(0, Math.round(Number(req.body.credits) || 0));
+      }
+      if (req.body.active != null) r.active = !!req.body.active;
+      if (req.body.note != null) r.note = String(req.body.note).slice(0, 200);
+      if (req.body.password) {
+        if (String(req.body.password).length < 6) throw new Error('Password must be 6+ characters.');
+        r.passSalt = crypto.randomBytes(12).toString('hex');
+        r.passHash = hashPass(r.passSalt, String(req.body.password));
+      }
+      return { id: r.id, credits: r.credits, active: r.active };
+    });
+    return res.json({ success: true, reseller: out });
+  } catch (e) {
+    return res.status(400).json({ error: e.message });
+  }
+});
+
+app.post('/api/admin/delete-reseller', async (req, res) => {
+  const state = await requireAdmin(req, res);
+  if (!state) return;
+  const { id } = req.body;
+  const c = credsFrom(req);
+
+  try {
+    await mutate(c, db => {
+      db.resellers.forEach(r => { if (r.parentId === id) r.parentId = null; });
+      db.resellers = db.resellers.filter(r => r.id !== id);
+      db.topups = db.topups.filter(t => t.resellerId !== id);
+    });
+    return res.json({ success: true });
+  } catch (e) {
+    return res.status(500).json({ error: e.message });
+  }
+});
+
+app.post('/api/admin/reseller-prices', async (req, res) => {
+  const state = await requireAdmin(req, res);
+  if (!state) return;
+  const { id, prices } = req.body;
+  const c = credsFrom(req);
+
+  try {
+    const out = await mutate(c, db => {
+      const r = db.resellers.find(x => x.id === id);
+      if (!r) throw new Error('Reseller not found.');
+      r.prices = cleanPriceMap(prices);
+      return r.prices;
+    });
+    return res.json({ success: true, prices: out });
+  } catch (e) {
+    return res.status(400).json({ error: e.message });
+  }
+});
+
+app.post('/api/admin/reseller-sub-prices', async (req, res) => {
+  const state = await requireAdmin(req, res);
+  if (!state) return;
+  const { id, prices } = req.body;
+  const c = credsFrom(req);
+
+  try {
+    const out = await mutate(c, db => {
+      const r = db.resellers.find(x => x.id === id);
+      if (!r) throw new Error('Reseller not found.');
+      r.subPrices = cleanPriceMap(prices);
+      return r.subPrices;
+    });
+    return res.json({ success: true, prices: out });
+  } catch (e) {
+    return res.status(400).json({ error: e.message });
+  }
+});
+
+app.post('/api/admin/global-prices', async (req, res) => {
+  const state = await requireAdmin(req, res);
+  if (!state) return;
+  const c = credsFrom(req);
+
+  try {
+    const out = await mutate(c, db => {
+      const src = req.body.prices || {};
+      for (const h of SELLABLE) {
+        if (src[h] == null || src[h] === '') continue;
+        const v = Number(src[h]);
+        if (!Number.isFinite(v) || v < 0) throw new Error('Prices must be 0 or more.');
+        db.pricing[h] = Math.round(v);
+      }
+      return db.pricing;
+    });
+    return res.json({ success: true, pricing: out });
+  } catch (e) {
+    return res.status(400).json({ error: e.message });
+  }
+});
+
+app.post('/api/admin/global-sub-prices', async (req, res) => {
+  const state = await requireAdmin(req, res);
+  if (!state) return;
+  const c = credsFrom(req);
+
+  try {
+    const out = await mutate(c, db => {
+      const src = req.body.prices || {};
+      for (const h of SELLABLE) {
+        if (src[h] == null || src[h] === '') continue;
+        const v = Number(src[h]);
+        if (!Number.isFinite(v) || v < 0) throw new Error('Prices must be 0 or more.');
+        db.subPricing[h] = Math.round(v);
+      }
+      return db.subPricing;
+    });
+    return res.json({ success: true, subPricing: out });
+  } catch (e) {
+    return res.status(400).json({ error: e.message });
+  }
+});
+
+/* All requests from every reseller and sub-reseller. */
+app.post('/api/admin/topups', async (req, res) => {
+  const state = await requireAdmin(req, res);
+  if (!state) return;
+  try {
+    const db = await getDb(true, credsFrom(req));
+    const names = {};
+    db.resellers.forEach(r => { names[r.id] = r.username; });
+    const list = db.topups.slice(0, 300).map(t => ({
+      ...t,
+      parentOf: t.parentId ? (names[t.parentId] || '—') : null
+    }));
+    return res.json({ topups: list });
+  } catch (e) {
+    return res.status(500).json({ error: e.message, topups: [] });
+  }
+});
+
+app.post('/api/admin/topup-decide', async (req, res) => {
+  const state = await requireAdmin(req, res);
+  if (!state) return;
+  const { id, approve } = req.body;
+  const c = credsFrom(req);
+
+  try {
+    const out = await mutate(c, db => {
+      const t = db.topups.find(x => x.id === id);
+      if (!t) throw new Error('Request not found.');
+      if (t.status !== 'pending') throw new Error('Already ' + t.status + '.');
+      t.status = approve ? 'approved' : 'rejected';
+      t.decidedAt = new Date().toISOString();
+      if (approve) {
+        const r = db.resellers.find(x => x.id === t.resellerId);
+        if (r) r.credits += t.amount;
+      }
+      return { id: t.id, status: t.status, amount: t.amount };
+    });
+    return res.json({ success: true, topup: out });
+  } catch (e) {
+    return res.status(400).json({ error: e.message });
+  }
+});
+
 /* ================= FRONTEND ================= */
 app.get('/admin', (req, res) => res.sendFile(path.join(FRONTEND_DIR, 'admin.html')));
+app.get('/reseller', (req, res) => res.sendFile(path.join(FRONTEND_DIR, 'reseller.html')));
 app.use(express.static(FRONTEND_DIR));
 
 /* ================= BOOT ================= */
