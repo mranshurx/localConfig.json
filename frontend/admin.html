@@ -99,6 +99,8 @@
   .btn-action.danger:hover{background:rgba(239,68,68,.25)}
   .btn-action.warn{background:rgba(245,158,11,.15);color:#f59e0b;border-color:rgba(245,158,11,.3)}
   .btn-action.warn:hover{background:rgba(245,158,11,.25)}
+  .btn-action.good{background:rgba(16,185,129,.15);color:#34d399;border-color:rgba(16,185,129,.3)}
+  .btn-action.good:hover{background:rgba(16,185,129,.25)}
   .filter-tab{padding:5px 11px;font-size:10.5px;border-radius:6px;background:rgba(255,255,255,.05);
     border:1px solid var(--card-border);color:#cacaca;cursor:pointer;font-family:inherit;text-transform:uppercase;letter-spacing:.05em}
   .filter-tab:hover{background:rgba(255,255,255,.12);color:#fff}
@@ -125,6 +127,13 @@
   .login-title span{color:var(--accent)}
   .login-sub{font-size:11px;color:var(--mut);margin-bottom:20px}
   .login-err{display:none;margin-top:12px;font-size:11px;color:#f87171}
+
+  #price-overlay{position:fixed;inset:0;background:rgba(0,0,0,.88);backdrop-filter:blur(5px);display:none;
+    align-items:center;justify-content:center;z-index:2100;padding:20px}
+  .price-box{background:var(--card-bg);border:1px solid var(--card-border);border-radius:16px;padding:24px;
+    width:min(520px,100%);max-height:90vh;overflow:auto}
+  .price-grid{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin:14px 0}
+  .price-grid label{font-size:10px;text-transform:uppercase;color:var(--mut);display:block;margin-bottom:4px}
 
   .toast-popup{position:fixed;bottom:24px;right:24px;background:#18181b;border:1px solid #3f3f46;color:#fff;
     padding:12px 18px;border-radius:10px;font-size:12px;box-shadow:0 10px 30px rgba(0,0,0,.5);display:none;z-index:3000;
@@ -158,6 +167,9 @@
       <a href="/" target="_blank" rel="noopener" class="btn-admin btn-admin-subtle" style="text-decoration:none;">
         Open Client Portal ↗
       </a>
+      <a href="/reseller" target="_blank" rel="noopener" class="btn-admin btn-admin-subtle" style="text-decoration:none;">
+        Reseller Portal ↗
+      </a>
       <button class="btn-admin btn-admin-subtle" onclick="lock()" title="Lock admin panel">Lock</button>
     </div>
   </header>
@@ -180,6 +192,10 @@
       <span id="stat-expired-keys" class="stat-val" style="color:#f87171;">—</span>
     </div>
     <div class="stat-card">
+      <span class="stat-label">Resellers</span>
+      <span id="stat-resellers" class="stat-val" style="color:#c084fc;">—</span>
+    </div>
+    <div class="stat-card">
       <span class="stat-label">Maintenance Mode</span>
       <span id="stat-maintenance-status" class="stat-val" style="font-size:20px;font-weight:700;">—</span>
     </div>
@@ -199,7 +215,7 @@
           <label class="form-label">Storage Token</label>
           <input id="gh-token" class="form-control" type="password" placeholder="paste storage token"
                  autocomplete="off" spellcheck="false" />
-          <span class="form-hint">Writes keys to <b>data/keys.json</b>. Needs a token with
+          <span class="form-hint">Writes keys and reseller data to <b>data/keys.json</b>. Needs a token with
             Contents: Read and write on this repo.</span>
         </div>
 
@@ -392,6 +408,79 @@
         <div class="panel-card-title" style="justify-content:space-between;">
           <div style="display:flex;align-items:center;gap:8px;">
             <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none"
+                 stroke="currentColor" stroke-width="2"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"></path>
+              <circle cx="9" cy="7" r="4"></circle><path d="M23 21v-2a4 4 0 0 0-3-3.87"></path>
+              <path d="M16 3.13a4 4 0 0 1 0 7.75"></path></svg>
+            Resellers
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <button id="global-price-btn" class="btn-action">Reseller Prices</button>
+            <button id="global-sub-price-btn" class="btn-action">Sub Prices</button>
+            <button class="btn-action" onclick="loadResellers()">Refresh</button>
+          </div>
+        </div>
+
+        <div class="notice">
+          <span>₹</span>
+          <span>Resellers marked <b>under</b> someone are sub-resellers; they cannot create more. Sub prices default to the separate sub table.</span>
+        </div>
+
+        <div style="display:grid;grid-template-columns:1fr 1fr 90px;gap:8px;margin-bottom:8px;">
+          <input id="nr-user" class="form-control" placeholder="username (a-z 0-9 _)" spellcheck="false" />
+          <input id="nr-pass" class="form-control" type="password" placeholder="password (6+ chars)" />
+          <input id="nr-credits" class="form-control" type="number" min="0" placeholder="₹" />
+        </div>
+        <div style="display:grid;grid-template-columns:1fr auto;gap:8px;margin-bottom:14px;">
+          <input id="nr-note" class="form-control" placeholder="note (optional)" />
+          <button class="btn-admin" onclick="createReseller()">+ Create Reseller</button>
+        </div>
+
+        <div class="table-container">
+          <table>
+            <thead>
+              <tr>
+                <th>Reseller</th>
+                <th>Under</th>
+                <th>Credits</th>
+                <th>Keys</th>
+                <th>Spent</th>
+                <th>State</th>
+                <th>Last Login</th>
+                <th style="text-align:right;">Actions</th>
+              </tr>
+            </thead>
+            <tbody id="reseller-tbody">
+              <tr><td colspan="8" style="text-align:center;color:#6b7280;padding:24px;">Loading resellers...</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="panel-card">
+        <div class="panel-card-title" style="justify-content:space-between;">
+          <div style="display:flex;align-items:center;gap:8px;">
+            <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none"
+                 stroke="currentColor" stroke-width="2"><rect x="2" y="5" width="20" height="14" rx="2"></rect>
+              <line x1="2" y1="10" x2="22" y2="10"></line></svg>
+            Top-up Requests
+          </div>
+          <button class="btn-action" onclick="loadTopups()">Refresh</button>
+        </div>
+        <div class="notice">Every request from every reseller and sub-reseller lands here for your approval.</div>
+        <div class="table-container">
+          <table>
+            <thead><tr><th>Reseller</th><th>Under</th><th>Amount</th><th>Ref</th><th>Status</th><th>Date</th><th style="text-align:right;">Actions</th></tr></thead>
+            <tbody id="topup-tbody">
+              <tr><td colspan="7" style="text-align:center;color:#6b7280;padding:24px;">Loading requests...</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="panel-card">
+        <div class="panel-card-title" style="justify-content:space-between;">
+          <div style="display:flex;align-items:center;gap:8px;">
+            <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none"
                  stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
               <polyline points="14 2 14 8 20 8"></polyline><line x1="16" y1="13" x2="8" y2="13"></line>
               <line x1="16" y1="17" x2="8" y2="17"></line></svg>
@@ -424,13 +513,14 @@
                 <th>Status</th>
                 <th>Plan</th>
                 <th>Devices</th>
+                <th>Source</th>
                 <th>Created</th>
                 <th>Expires</th>
                 <th style="text-align:right;">Actions</th>
               </tr>
             </thead>
             <tbody id="keys-tbody">
-              <tr><td colspan="7" style="text-align:center;color:#6b7280;padding:24px;">Loading keys...</td></tr>
+              <tr><td colspan="8" style="text-align:center;color:#6b7280;padding:24px;">Loading keys...</td></tr>
             </tbody>
           </table>
         </div>
@@ -450,6 +540,20 @@
            autocomplete="current-password" style="text-align:center;" />
     <button class="btn-admin" style="width:100%;margin-top:12px;" onclick="adminLogin()">Unlock Panel</button>
     <p id="admin-login-error" class="login-err">wrong password</p>
+  </div>
+</div>
+
+<div id="price-overlay">
+  <div class="price-box">
+    <div class="panel-card-title" style="margin-bottom:6px;">
+      <span id="price-title">Prices</span>
+    </div>
+    <div class="notice">Blank = fall back to the default table. 0 = not sellable.</div>
+    <div class="price-grid" id="price-grid"></div>
+    <div style="display:flex;gap:8px;">
+      <button class="btn-admin" style="flex:1;" onclick="savePrices()">Save Prices</button>
+      <button class="btn-admin btn-admin-subtle" onclick="closePrices()">Cancel</button>
+    </div>
   </div>
 </div>
 
@@ -475,20 +579,26 @@ const PLANS = {
   24:"1 Day", 72:"3 Days", 168:"7 Days", 336:"14 Days",
   720:"30 Days", 8760:"365 Days", 999999:"Lifetime"
 };
+const HOURS = [1,3,6,12,24,72,168,336,720,8760,999999];
 
 /* ============================================================
    STATE
    ============================================================ */
 let adminPass = sessionStorage.getItem(PASS_KEY) || "";
 let allKeys   = [];
+let names     = {};
+let allRes    = [];
 let filter    = "all";
 let search    = "";
 let tickTimer = null;
 let pingTimer = null;
 let autoTimer = null;
 let watchTimer = null;
+let priceTarget = null;
+let priceMode   = "reseller";   /* reseller | resellersub | global | globalsub */
 
 const $ = id => document.getElementById(id);
+const money = n => "₹" + (Number(n) || 0);
 
 /* ============================================================
    HELPERS
@@ -560,7 +670,7 @@ async function saveGh(){
     if(d.success){
       ghOut("Connected to config");
       toast("token saved");
-      loadKeys();
+      loadKeys(); loadResellers();
     } else {
       ghOut(d.error || "failed to connect storage");
       toast("storage rejected the token");
@@ -824,6 +934,7 @@ async function loadKeys(){
     const d = await api("/api/admin/list-keys", {});
     if(!d.keys) return;
     allKeys = d.keys;
+    names = d.resellerNames || {};
     if(d.maintenance){
       $("maint-toggle").checked = !!d.maintenance.enabled;
       $("maint-msg").value = d.maintenance.message || "";
@@ -845,6 +956,28 @@ async function loadKeys(){
   }catch(e){
     if(e.message !== "unauthorized") toast("failed to load keys");
   }
+}
+
+async function loadResellers(){
+  try{
+    const d = await api("/api/admin/list-resellers", {});
+    if(!d.resellers) return;
+    allRes = d.resellers;
+    $("stat-resellers").textContent = allRes.length;
+    renderResellers();
+    if(d.pricing) window._pricing = d.pricing;
+    if(d.subPricing) window._subPricing = d.subPricing;
+    loadTopups();
+  }catch(e){
+    if(e.message !== "unauthorized") toast("failed to load resellers");
+  }
+}
+
+async function loadTopups(){
+  try{
+    const d = await api("/api/admin/topups", {});
+    renderTopups(d.topups || []);
+  }catch(e){}
 }
 
 /* ============================================================
@@ -905,7 +1038,7 @@ function render(){
 
   const tb = $("keys-tbody");
   if(!rows.length){
-    tb.innerHTML = `<tr><td colspan="7" style="text-align:center;color:#6b7280;padding:24px;">No keys found.</td></tr>`;
+    tb.innerHTML = `<tr><td colspan="8" style="text-align:center;color:#6b7280;padding:24px;">No keys found.</td></tr>`;
     return;
   }
 
@@ -923,11 +1056,17 @@ function render(){
       ? `<button class="btn-action warn" onclick="resetDevice('${key}')" title="Clear the bound device">Reset HWID</button>`
       : "";
 
+    const src = k.resellerId
+      ? `<span class="plan-tag">${esc(names[k.resellerId] || "reseller")}</span>
+         <span class="cell-sub dim">${money(k.cost)}</span>`
+      : `<span class="dim">owner</span>`;
+
     return `<tr>
       <td class="key-code">${key}</td>
       <td><span class="badge badge-${st}">${st}</span></td>
       <td><span class="plan-tag">${esc(planLabel(k))}</span></td>
       <td>${devicesCell(k)}</td>
+      <td>${src}</td>
       <td class="dim">${esc(fmtDate(k.createdAt))}</td>
       <td>${expiresCell(k)}</td>
       <td>
@@ -942,8 +1081,70 @@ function render(){
   }).join("");
 }
 
+function renderResellers(){
+  const tb = $("reseller-tbody");
+  if(!allRes.length){
+    tb.innerHTML = `<tr><td colspan="8" style="text-align:center;color:#6b7280;padding:24px;">No resellers yet.</td></tr>`;
+    return;
+  }
+  tb.innerHTML = allRes.map(r => {
+    const sub = !!r.parent;
+    return `<tr>
+    <td class="key-code">${sub ? "↳ " : ""}${esc(r.username)}
+      ${r.note ? `<span class="cell-sub dim">${esc(r.note)}</span>` : ""}
+      ${r.hasQr ? `<span class="cell-sub" style="color:#34d399">qr set</span>` : ""}</td>
+    <td class="dim">${sub ? esc(r.parent) : "<b style='color:#fff'>owner</b>"}</td>
+    <td class="key-code">${money(r.credits)}</td>
+    <td>${r.keysMade}${r.subs ? ` <span class="cell-sub dim">${r.subs} sub</span>` : ""}</td>
+    <td class="dim">${money(r.totalSpent)}</td>
+    <td><span class="badge ${r.active ? "badge-active" : "badge-expired"}">${r.active ? "active" : "disabled"}</span></td>
+    <td class="dim">${esc(fmtDate(r.lastLoginAt))}</td>
+    <td>
+      <div class="action-group">
+        <button class="btn-action good" onclick="addCredits('${r.id}','${esc(r.username)}')">+ Credits</button>
+        <button class="btn-action" onclick="openPrices('${r.id}','${esc(r.username)}')">Prices</button>
+        <button class="btn-action" onclick="openSubPrices('${r.id}','${esc(r.username)}')">Sub ₹</button>
+        <button class="btn-action" onclick="setPass('${r.id}','${esc(r.username)}')">Pass</button>
+        <button class="btn-action warn" onclick="toggleActive('${r.id}',${r.active ? "false" : "true"})">${r.active ? "Disable" : "Enable"}</button>
+        <button class="btn-action danger" onclick="deleteReseller('${r.id}','${esc(r.username)}')">Delete</button>
+      </div>
+    </td>
+  </tr>`;
+  }).join("");
+}
+
+function renderTopups(list){
+  const tb = $("topup-tbody");
+  const pending = list.filter(t => t.status === "pending");
+  const shown = pending.concat(list.filter(t => t.status !== "pending")).slice(0, 80);
+  if(!shown.length){
+    tb.innerHTML = `<tr><td colspan="7" style="text-align:center;color:#6b7280;padding:24px;">No requests.</td></tr>`;
+    return;
+  }
+  tb.innerHTML = shown.map(t => `<tr>
+    <td class="key-code">${esc(t.username || "—")}</td>
+    <td class="dim">${t.parentOf ? esc(t.parentOf) : "—"}</td>
+    <td class="key-code">${money(t.amount)}</td>
+    <td class="dim">${esc(t.reference || "—")}</td>
+    <td><span class="badge ${t.status === "approved" ? "badge-active" : (t.status === "rejected" ? "badge-expired" : "badge-unbound")}">${esc(t.status)}</span></td>
+    <td class="dim">${esc(fmtDate(t.createdAt))}</td>
+    <td>
+      <div class="action-group">
+        ${t.status === "pending" ? `
+          <button class="btn-action good" onclick="decideTopup('${t.id}', true)">Approve</button>
+          <button class="btn-action danger" onclick="decideTopup('${t.id}', false)">Reject</button>` : ""}
+      </div>
+    </td>
+  </tr>`).join("");
+}
+
+function renderNodesLegacy(){
+  $("nodes-list").innerHTML = `<div class="node-row"><div style="font-size:11px;color:var(--mut);">no readable node</div></div>`;
+  paintNode();
+}
+
 /* ============================================================
-   ACTIONS
+   ACTIONS — keys
    ============================================================ */
 async function createKeys(){
   const durationHours = $("gen-duration").value;
@@ -1034,6 +1235,156 @@ async function updateMaintenance(){
 }
 
 /* ============================================================
+   ACTIONS — resellers
+   ============================================================ */
+async function createReseller(){
+  const username = $("nr-user").value.trim().toLowerCase();
+  const password = $("nr-pass").value;
+  const credits = parseInt($("nr-credits").value, 10) || 0;
+  const note = $("nr-note").value.trim();
+
+  if(!username || !password){ toast("username and password required"); return; }
+  try{
+    const d = await api("/api/admin/create-reseller", { username, password, credits, note });
+    if(d.success){
+      toast("reseller created: " + d.username);
+      $("nr-user").value = ""; $("nr-pass").value = ""; $("nr-credits").value = ""; $("nr-note").value = "";
+      loadResellers();
+    } else toast(d.error || "failed to create");
+  }catch(e){
+    if(e.message !== "unauthorized") toast("network error");
+  }
+}
+
+async function addCredits(id, name){
+  const raw = prompt(`Credits to add for ${name} (negative to deduct):`, "100");
+  if(raw === null) return;
+  const addCredits = Math.round(Number(raw));
+  if(!Number.isFinite(addCredits) || addCredits === 0){ toast("enter a non-zero number"); return; }
+  try{
+    const d = await api("/api/admin/update-reseller", { id, addCredits });
+    if(d.success){ toast(`${name} → ${money(d.reseller.credits)}`); loadResellers(); }
+    else toast(d.error || "failed");
+  }catch(e){
+    if(e.message !== "unauthorized") toast("network error");
+  }
+}
+
+async function setPass(id, name){
+  const pw = prompt(`New password for ${name} (6+ chars):`, "");
+  if(!pw) return;
+  try{
+    const d = await api("/api/admin/update-reseller", { id, password: pw });
+    if(d.success) toast("password updated");
+    else toast(d.error || "failed");
+  }catch(e){
+    if(e.message !== "unauthorized") toast("network error");
+  }
+}
+
+async function toggleActive(id, active){
+  try{
+    const d = await api("/api/admin/update-reseller", { id, active });
+    if(d.success){ toast(active ? "enabled" : "disabled"); loadResellers(); }
+    else toast(d.error || "failed");
+  }catch(e){
+    if(e.message !== "unauthorized") toast("network error");
+  }
+}
+
+async function deleteReseller(id, name){
+  if(!confirm(`Delete reseller ${name}?\n\nTheir keys stay valid. Any resellers under them become top-level.`)) return;
+  try{
+    const d = await api("/api/admin/delete-reseller", { id });
+    if(d.success){ toast("deleted"); loadResellers(); }
+    else toast(d.error || "failed");
+  }catch(e){
+    if(e.message !== "unauthorized") toast("network error");
+  }
+}
+
+async function decideTopup(id, approve){
+  try{
+    const d = await api("/api/admin/topup-decide", { id, approve });
+    if(d.success){ toast(approve ? `approved ${money(d.topup.amount)}` : "rejected"); loadTopups(); loadResellers(); }
+    else toast(d.error || "failed");
+  }catch(e){
+    if(e.message !== "unauthorized") toast("network error");
+  }
+}
+
+/* ============================================================
+   PRICE EDITOR
+   ============================================================ */
+function priceInputs(prices){
+  $("price-grid").innerHTML = HOURS.map(h => `
+    <div>
+      <label>${esc(PLANS[h])}</label>
+      <input class="form-control" data-hours="${h}" type="number" min="0" step="1"
+             value="${prices && prices[h] != null ? prices[h] : ""}" placeholder="—" />
+    </div>`).join("");
+}
+
+function openPrices(id, name){
+  priceMode = "reseller";
+  priceTarget = id;
+  $("price-title").textContent = "Reseller prices — " + name;
+  const r = allRes.find(x => x.id === id);
+  priceInputs(r ? r.prices : {});
+  $("price-overlay").style.display = "flex";
+}
+
+function openSubPrices(id, name){
+  priceMode = "resellersub";
+  priceTarget = id;
+  $("price-title").textContent = "Prices for subs of " + name;
+  const r = allRes.find(x => x.id === id);
+  priceInputs(r ? r.subPrices : {});
+  $("price-overlay").style.display = "flex";
+}
+
+function openGlobalPrices(){
+  priceMode = "global";
+  priceTarget = null;
+  $("price-title").textContent = "Default Reseller Prices";
+  priceInputs(window._pricing || {});
+  $("price-overlay").style.display = "flex";
+}
+
+function openGlobalSubPrices(){
+  priceMode = "globalsub";
+  priceTarget = null;
+  $("price-title").textContent = "Default Sub-Reseller Prices";
+  priceInputs(window._subPricing || {});
+  $("price-overlay").style.display = "flex";
+}
+
+function closePrices(){ $("price-overlay").style.display = "none"; }
+
+async function savePrices(){
+  const prices = {};
+  document.querySelectorAll("#price-grid input").forEach(i => {
+    const v = i.value.trim();
+    if(v !== "") prices[i.dataset.hours] = parseInt(v, 10);
+  });
+  try{
+    let d;
+    if(priceMode === "reseller")         d = await api("/api/admin/reseller-prices", { id: priceTarget, prices });
+    else if(priceMode === "resellersub") d = await api("/api/admin/reseller-sub-prices", { id: priceTarget, prices });
+    else if(priceMode === "global")      d = await api("/api/admin/global-prices", { prices });
+    else                                 d = await api("/api/admin/global-sub-prices", { prices });
+
+    if(d.success){
+      toast("prices saved");
+      closePrices();
+      loadResellers();
+    } else toast(d.error || "failed");
+  }catch(e){
+    if(e.message !== "unauthorized") toast("network error");
+  }
+}
+
+/* ============================================================
    SERVER PING
    ============================================================ */
 async function ping(){
@@ -1056,10 +1407,11 @@ async function ping(){
    BOOT
    ============================================================ */
 function bootDashboard(){
-  renderNodes();
+  renderNodesLegacy();
   paintStorage();
   $("gh-token").value = ghCfg().token || "";
   loadKeys();
+  loadResellers();
   ping();
 
   clearInterval(pingTimer);
@@ -1067,7 +1419,7 @@ function bootDashboard(){
   clearInterval(tickTimer);
 
   pingTimer = setInterval(ping, 30000);
-  autoTimer = setInterval(loadKeys, 20000);   /* re-pull data — catches activations */
+  autoTimer = setInterval(() => { loadKeys(); loadResellers(); }, 20000);   /* re-pull data — catches activations */
   tickTimer = setInterval(render, 1000);      /* live countdown */
 }
 
@@ -1098,12 +1450,14 @@ $("admin-password").addEventListener("keydown", e => {
 });
 
 document.addEventListener("visibilitychange", () => {
-  if(!document.hidden && adminPass) loadKeys();
+  if(!document.hidden && adminPass){ loadKeys(); loadResellers(); }
 });
 
 window.addEventListener("DOMContentLoaded", () => {
   paintStorage();
-  paintNode();
+  renderNodesLegacy();
+  $("global-price-btn").addEventListener("click", openGlobalPrices);
+  $("global-sub-price-btn").addEventListener("click", openGlobalSubPrices);
   if(adminPass){ bootDashboard(); startWatch(); }
   else showLogin();
 });
